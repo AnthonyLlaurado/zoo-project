@@ -1,0 +1,80 @@
+name: Database setup and role check
+
+# Starts a throwaway PostgreSQL database, runs db/setup.sql, then runs the
+# add/search program as different roles to confirm the permissions work.
+# The password is read ONLY from the repository secret ZOO_DB_PASSWORD
+# (Settings > Secrets and variables > Actions). It is never written in this file.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  setup-and-check:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+          POSTGRES_DB: zoo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PGPASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_NAME: zoo
+      # In this throwaway test database every account uses the same secret.
+      ZOO_OWNER_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+      ZOO_VISITOR_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+      ZOO_KEEPER_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+      ZOO_VET_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+      ZOO_DIRECTOR_PASSWORD: ${{ secrets.ZOO_DB_PASSWORD }}
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Run the setup script
+        run: |
+          psql -h localhost -U postgres -d zoo \
+            -v owner_pw="$ZOO_OWNER_PASSWORD" \
+            -v visitor_pw="$ZOO_VISITOR_PASSWORD" \
+            -v keeper_pw="$ZOO_KEEPER_PASSWORD" \
+            -v vet_pw="$ZOO_VET_PASSWORD" \
+            -v director_pw="$ZOO_DIRECTOR_PASSWORD" \
+            -f db/setup.sql
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Allowed calls succeed
+        run: |
+          python zoo_cli.py search --role visitor --show name,species animals name Zuri
+          python zoo_cli.py add --role vet treatment_notes animal_id=1 vet_id=4 "note=Workflow check"
+          python zoo_cli.py search --role director --show username,salary users role keeper
+
+      - name: Denied calls are refused
+        run: |
+          if python zoo_cli.py search --role keeper treatment_notes animal_id 4; then
+            echo "Keeper should have been denied"; exit 1
+          fi
+          if python zoo_cli.py search --role director --show password_hash users role keeper; then
+            echo "Director should not read password_hash"; exit 1
+          fi
+          if python zoo_cli.py add --role director medication_orders animal_id=1 requested_by=5 medication=X reason=Y; then
+            echo "Director should not add orders"; exit 1
+          fi
